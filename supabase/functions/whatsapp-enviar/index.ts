@@ -9,7 +9,7 @@
 //   { acao: 'status' }        → configurado? (sem mostrar segredo)
 //   { acao: 'criar_modelos' } → cria os 8 modelos na conta do WhatsApp (WABA)
 //   { acao: 'modelos' }       → situação de cada modelo (aprovado/pendente/rejeitado)
-//   { acao: 'teste' }         → manda o "hello_world" da Meta pro número de aviso interno
+//   { acao: 'teste' }         → manda o modelo dupuro_aviso_interno pro número de aviso interno (precisa estar aprovado)
 //
 // Secrets: WA_TOKEN (token da Meta), WA_PHONE_ID (identificação do número),
 //          WA_WABA_ID (conta do WhatsApp Business), opcional WA_API_VERSION.
@@ -30,7 +30,7 @@ const RASTREIO = 'https://www.dupuroacai.com/delivery/acompanhar.html?t='
 const MODELOS: any[] = [
   { name: 'dupuro_cadastro_aprovado', body: 'Olá, {{1}}! Seu cadastro de revendedor na Dupuro Açaí foi aprovado. Já dá pra fazer pedidos pelo painel, com os preços de revenda.',
     ex: ['Maria'], botao: { text: 'Abrir o painel', url: 'https://www.dupuroacai.com/area-cliente/login.html' } },
-  { name: 'dupuro_pedido_recebido', body: 'Recebemos o seu pedido {{1}}, no valor de {{2}}. Agora a Dupuro confere o estoque e você recebe outra mensagem quando ele for confirmado.',
+  { name: 'dupuro_pedido_recebido', body: 'Recebemos o seu pedido {{1}}, no valor de {{2}}. Qualquer novidade, a gente avisa por aqui.',
     ex: ['PED-1035', 'R$ 337,00'] },
   { name: 'dupuro_pedido_confirmado', body: 'Seu pedido {{1}} foi confirmado! {{2}}. Qualquer mudança, a gente avisa por aqui.',
     ex: ['PED-1035', 'Entrega sex 23/10, de manhã (8h às 12h)'] },
@@ -100,10 +100,7 @@ Deno.serve(async (req: Request) => {
       if (b.acao === 'teste') {
         const { data: cfg } = await sb.from('whatsapp_config').select('aviso_interno').eq('id', 1).single()
         if (!cfg?.aviso_interno) return json({ error: 'Sem número de aviso interno.' }, 400)
-        const r = await chamar(Deno.env.get('WA_PHONE_ID') + '/messages', {
-          messaging_product: 'whatsapp', to: cfg.aviso_interno, type: 'template',
-          template: { name: 'hello_world', language: { code: 'en_US' } },
-        })
+        const r = await enviarLinha({ destino: cfg.aviso_interno, modelo: 'dupuro_aviso_interno', variaveis: ['Teste', 'mensagem de teste do painel'] })
         return json(r.ok ? { ok: true } : { error: r.dados?.error?.message || 'A Meta recusou o envio.' }, r.ok ? 200 : 400)
       }
 

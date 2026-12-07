@@ -1,6 +1,7 @@
 -- ==========================================================================
 -- Dupuro Açaí — Esquema completo do banco vivo
 -- Gerado por dump em 2026-11-17 do projeto zqadfktfplrbrjmepllh
+-- Atualização parcial em 2026-12-07: corpos de wa_*/aviso_* (migrations 087 e 088) pelo pg_get_functiondef vivo; o restante segue o dump de 2026-11-17.
 -- Este arquivo reflete o esquema completo para um projeto NOVO.
 -- Espelho incremental das migrações fica em migration_002→061.
 --
@@ -1684,23 +1685,28 @@ revoke execute on function public.wa_aviso_interno(text, text, text, text, text,
 grant execute on function public.wa_aviso_interno(text, text, text, text, text, text) to service_role;
 
 -- wa_profiles_evento
-create or replace function public.wa_profiles_evento()
- returns trigger
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.wa_profiles_evento()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 begin
-  if tg_op = 'INSERT' then
-    if coalesce(new.role, 'revendedor') = 'revendedor' and not coalesce(new.conta_teste, false) then
-      perform public.wa_aviso_interno('cadastro:' || new.id, 'Novo cadastro de revendedor',
-        coalesce(nullif(new.empresa, ''), new.nome, 'sem nome') || coalesce(' (' || nullif(new.cidade, '') || ')', '') || ' esperando aprovação',
-        'cadastro', new.id::text, 'pendente');
+  begin
+    if tg_op = 'INSERT' then
+      if coalesce(new.role, 'revendedor') = 'revendedor' and not coalesce(new.conta_teste, false) then
+        perform public.wa_aviso_interno('cadastro:' || new.id, 'Novo cadastro de revendedor',
+          coalesce(nullif(new.empresa, ''), new.nome, 'sem nome') || coalesce(' (' || nullif(new.cidade, '') || ')', '') || ' esperando aprovação',
+          'cadastro', new.id::text, 'pendente');
+      end if;
+    elsif new.status = 'aprovado' and old.status is distinct from 'aprovado' and new.role = 'revendedor' and new.aceita_whatsapp
+          and not coalesce(new.conta_teste, false) then
+      perform public.wa_enfileirar('cadastro_aprovado:' || new.id, 'dupuro_cadastro_aprovado', public.wa_telefone(new.telefone),
+        jsonb_build_array(initcap(split_part(trim(coalesce(new.nome, '')), ' ', 1))), 'cadastro', new.id::text, 'aprovado', interval '60 seconds');
     end if;
-  elsif new.status = 'aprovado' and old.status is distinct from 'aprovado' and new.role = 'revendedor' and new.aceita_whatsapp then
-    perform public.wa_enfileirar('cadastro_aprovado:' || new.id, 'dupuro_cadastro_aprovado', public.wa_telefone(new.telefone),
-      jsonb_build_array(initcap(split_part(trim(coalesce(new.nome, '')), ' ', 1))), 'cadastro', new.id::text, 'aprovado', interval '60 seconds');
-  end if;
+  exception when others then
+    raise warning 'wa_profiles_evento: aviso de WhatsApp falhou (perfil gravado): %', sqlerrm;
+  end;
   return new;
 end;
 $function$;
@@ -1708,19 +1714,20 @@ revoke execute on function public.wa_profiles_evento() from public, anon, authen
 grant execute on function public.wa_profiles_evento() to service_role;
 
 -- wa_pedido_evento
-create or replace function public.wa_pedido_evento(p_numero text, p_status text, p_rid uuid, p_total numeric, p_info jsonb)
- returns void
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.wa_pedido_evento(p_numero text, p_status text, p_rid uuid, p_total numeric, p_info jsonb)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare
   p record;
   v_tel text;
   v_quando text := public.wa_quando(nullif(p_info->>'data', '')::date, p_info->>'turno');
   v_retira boolean := coalesce(p_info->>'tipo', '') = 'retirada';
 begin
-  select nome, empresa, telefone, aceita_whatsapp into p from public.profiles where id = p_rid;
+  select nome, empresa, telefone, aceita_whatsapp, conta_teste into p from public.profiles where id = p_rid;
+  if coalesce(p.conta_teste, false) then return; end if;
   v_tel := case when coalesce(p.aceita_whatsapp, false) then public.wa_telefone(p.telefone) end;
   if p_status = 'enviado' then
     perform public.wa_enfileirar('pedido_recebido:' || p_numero, 'dupuro_pedido_recebido', v_tel,
@@ -1744,22 +1751,26 @@ revoke execute on function public.wa_pedido_evento(text, text, uuid, numeric, js
 grant execute on function public.wa_pedido_evento(text, text, uuid, numeric, jsonb) to service_role;
 
 -- wa_orders_insert
-create or replace function public.wa_orders_insert()
- returns trigger
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.wa_orders_insert()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare g record;
 begin
-  for g in
-    select numero, (array_agg(revendedor_id))[1] rid, (array_agg(entrega_info))[1] info
-      from novas where origem = 'revendedor' and status = 'enviado' and revendedor_id is not null
-     group by numero
-  loop
-    perform public.wa_pedido_evento(g.numero, 'enviado', g.rid,
-      (select sum(valor) from public.orders where numero = g.numero), g.info);
-  end loop;
+  begin
+    for g in
+      select numero, (array_agg(revendedor_id))[1] rid, (array_agg(entrega_info))[1] info
+        from novas where origem = 'revendedor' and status in ('enviado', 'processando') and revendedor_id is not null
+       group by numero
+    loop
+      perform public.wa_pedido_evento(g.numero, 'enviado', g.rid,
+        (select sum(valor) from public.orders where numero = g.numero), g.info);
+    end loop;
+  exception when others then
+    raise warning 'wa_orders_insert: aviso de WhatsApp falhou (pedido gravado): %', sqlerrm;
+  end;
   return null;
 end;
 $function$;
@@ -1767,24 +1778,28 @@ revoke execute on function public.wa_orders_insert() from public, anon, authenti
 grant execute on function public.wa_orders_insert() to service_role;
 
 -- wa_orders_update
-create or replace function public.wa_orders_update()
- returns trigger
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.wa_orders_update()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare g record;
 begin
-  for g in
-    select d.numero, d.status, (array_agg(d.revendedor_id))[1] rid, (array_agg(d.entrega_info))[1] info
-      from depois d join antes a on a.id = d.id
-     where d.status is distinct from a.status and d.origem = 'revendedor' and d.revendedor_id is not null
-       and d.status in ('processando', 'entregue')
-     group by d.numero, d.status
-  loop
-    perform public.wa_pedido_evento(g.numero, g.status, g.rid,
-      (select sum(valor) from public.orders where numero = g.numero), g.info);
-  end loop;
+  begin
+    for g in
+      select d.numero, d.status, (array_agg(d.revendedor_id))[1] rid, (array_agg(d.entrega_info))[1] info
+        from depois d join antes a on a.id = d.id
+       where d.status is distinct from a.status and d.origem = 'revendedor' and d.revendedor_id is not null
+         and d.status in ('processando', 'entregue')
+       group by d.numero, d.status
+    loop
+      perform public.wa_pedido_evento(g.numero, g.status, g.rid,
+        (select sum(valor) from public.orders where numero = g.numero), g.info);
+    end loop;
+  exception when others then
+    raise warning 'wa_orders_update: aviso de WhatsApp falhou (pedido atualizado): %', sqlerrm;
+  end;
   return null;
 end;
 $function$;
@@ -1792,37 +1807,43 @@ revoke execute on function public.wa_orders_update() from public, anon, authenti
 grant execute on function public.wa_orders_update() to service_role;
 
 -- wa_delivery_evento
-create or replace function public.wa_delivery_evento()
- returns trigger
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.wa_delivery_evento()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare
-  v_tel text := case when new.aceita_whatsapp then public.wa_telefone(new.cliente_telefone) end;
-  v_quando text := public.wa_quando(new.data_entrega, new.periodo);
+  v_tel text;
+  v_quando text;
 begin
   if new.status is not distinct from old.status then return new; end if;
-  if new.status = 'pago' then
-    if new.pagar_na_entrega then
-      perform public.wa_aviso_interno('delivery:' || new.codigo, 'Delivery confirmado (pagar na entrega)',
-        new.codigo || ' de ' || new.cliente_nome || ', ' || public.wa_brl(new.total) || ' a receber na entrega' || coalesce(', entrega ' || v_quando, ''),
-        'delivery', new.codigo, 'pago');
-    else
-      perform public.wa_enfileirar('delivery_pago:' || new.codigo, 'dupuro_delivery_pago', v_tel,
-        jsonb_build_array(initcap(split_part(trim(new.cliente_nome), ' ', 1)), new.codigo, coalesce(v_quando, 'no horário combinado')),
-        'delivery', new.codigo, 'pago', interval '0', new.token::text);
-      perform public.wa_aviso_interno('delivery:' || new.codigo, 'Delivery pago',
-        new.codigo || ' de ' || new.cliente_nome || ', ' || public.wa_brl(new.total) || coalesce(', entrega ' || v_quando, ''),
-        'delivery', new.codigo, 'pago');
+  begin
+    v_tel := case when new.aceita_whatsapp then public.wa_telefone(new.cliente_telefone) end;
+    v_quando := public.wa_quando(new.data_entrega, new.periodo);
+    if new.status = 'pago' then
+      if new.pagar_na_entrega then
+        perform public.wa_aviso_interno('delivery:' || new.codigo, 'Delivery confirmado (pagar na entrega)',
+          new.codigo || ' de ' || new.cliente_nome || ', ' || public.wa_brl(new.total) || ' a receber na entrega' || coalesce(', entrega ' || v_quando, ''),
+          'delivery', new.codigo, 'pago');
+      else
+        perform public.wa_enfileirar('delivery_pago:' || new.codigo, 'dupuro_delivery_pago', v_tel,
+          jsonb_build_array(initcap(split_part(trim(new.cliente_nome), ' ', 1)), new.codigo, coalesce(v_quando, 'no horário combinado')),
+          'delivery', new.codigo, 'pago', interval '0', new.token::text);
+        perform public.wa_aviso_interno('delivery:' || new.codigo, 'Delivery pago',
+          new.codigo || ' de ' || new.cliente_nome || ', ' || public.wa_brl(new.total) || coalesce(', entrega ' || v_quando, ''),
+          'delivery', new.codigo, 'pago');
+      end if;
+    elsif new.status = 'em_rota' then
+      perform public.wa_enfileirar('delivery_saiu:' || new.codigo, 'dupuro_delivery_saiu', v_tel,
+        jsonb_build_array(new.codigo), 'delivery', new.codigo, 'em_rota', interval '60 seconds', new.token::text);
+    elsif new.status = 'entregue' then
+      perform public.wa_enfileirar('delivery_entregue:' || new.codigo, 'dupuro_delivery_entregue', v_tel,
+        jsonb_build_array(new.codigo), 'delivery', new.codigo, 'entregue', interval '60 seconds');
     end if;
-  elsif new.status = 'em_rota' then
-    perform public.wa_enfileirar('delivery_saiu:' || new.codigo, 'dupuro_delivery_saiu', v_tel,
-      jsonb_build_array(new.codigo), 'delivery', new.codigo, 'em_rota', interval '60 seconds', new.token::text);
-  elsif new.status = 'entregue' then
-    perform public.wa_enfileirar('delivery_entregue:' || new.codigo, 'dupuro_delivery_entregue', v_tel,
-      jsonb_build_array(new.codigo), 'delivery', new.codigo, 'entregue', interval '60 seconds');
-  end if;
+  exception when others then
+    raise warning 'wa_delivery_evento: aviso de WhatsApp falhou (delivery atualizado): %', sqlerrm;
+  end;
   return new;
 end;
 $function$;
@@ -1830,13 +1851,19 @@ revoke execute on function public.wa_delivery_evento() from public, anon, authen
 grant execute on function public.wa_delivery_evento() to service_role;
 
 -- wa_pegar_lote
-create or replace function public.wa_pegar_lote(p_limite integer default 20)
- returns setof whatsapp_envios
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.wa_pegar_lote(p_limite integer DEFAULT 20)
+ RETURNS SETOF whatsapp_envios
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 begin
+  update public.whatsapp_envios e set status = 'ignorado', erro = 'dono já avisou ou dispensou na mão'
+   where e.status = 'pendente' and e.enviar_apos <= now()
+     and e.modelo <> 'dupuro_aviso_interno' and e.ref not like 'interno:%'
+     and exists (select 1 from public.avisos_cliente a
+                  where a.origem_tipo = e.origem_tipo and a.origem_ref = e.origem_ref and a.evento = e.evento_status
+                    and (a.avisado_em is not null or a.dispensado_em is not null));
   update public.whatsapp_envios e set status = 'ignorado', erro = 'evento mudou antes do envio'
    where e.status = 'pendente' and e.enviar_apos <= now() and e.evento_status is not null and (
      (e.origem_tipo = 'pedido' and e.evento_status <> 'enviado' and coalesce((select o.status from public.orders o where o.numero = e.origem_ref limit 1), '') <> e.evento_status)
@@ -1856,17 +1883,25 @@ revoke execute on function public.wa_pegar_lote(integer) from public, anon, auth
 grant execute on function public.wa_pegar_lote(integer) to service_role;
 
 -- wa_marcar
-create or replace function public.wa_marcar(p_id bigint, p_ok boolean, p_resposta jsonb, p_erro text)
- returns void
- language sql
- security definer
- as $function$
+CREATE OR REPLACE FUNCTION public.wa_marcar(p_id bigint, p_ok boolean, p_resposta jsonb, p_erro text)
+ RETURNS void
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
   update public.whatsapp_envios set
     status = case when p_ok then 'enviado' when tentativas >= 5 then 'erro' else 'pendente' end,
     enviado_em = case when p_ok then now() end,
     enviar_apos = case when p_ok then enviar_apos else now() + interval '2 minutes' end,
     resposta = p_resposta, erro = p_erro
   where id = p_id;
+
+  update public.avisos_cliente a set avisado_em = now()
+    from public.whatsapp_envios e
+   where e.id = p_id and p_ok and e.status = 'enviado'
+     and e.modelo <> 'dupuro_aviso_interno' and e.ref not like 'interno:%'
+     and a.origem_tipo = e.origem_tipo and a.origem_ref = e.origem_ref and a.evento = e.evento_status
+     and a.avisado_em is null and a.dispensado_em is null;
 $function$;
 revoke execute on function public.wa_marcar(bigint, boolean, jsonb, text) from public, anon, authenticated;
 grant execute on function public.wa_marcar(bigint, boolean, jsonb, text) to service_role;
@@ -1909,12 +1944,12 @@ revoke execute on function public.aviso_profiles_evento() from public, anon, aut
 grant execute on function public.aviso_profiles_evento() to service_role;
 
 -- aviso_orders_evento
-create or replace function public.aviso_orders_evento()
- returns trigger
- language plpgsql
- security definer
- set search_path to 'public'
-as $function$
+CREATE OR REPLACE FUNCTION public.aviso_orders_evento()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare g record;
 begin
   for g in
@@ -1927,7 +1962,7 @@ begin
       case when g.novo = 'cancelado' and g.antigo = 'enviado' then 'recusado'
            when g.novo in ('processando', 'entregue', 'cancelado') then g.novo end,
       p.nome, p.telefone, jsonb_build_object('empresa', p.empresa))
-      from public.profiles p where p.id = g.rid;
+      from public.profiles p where p.id = g.rid and not coalesce(p.conta_teste, false);
   end loop;
   return null;
 end $function$;
