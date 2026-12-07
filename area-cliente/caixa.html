@@ -353,10 +353,21 @@
     <section class="tab-panel hidden" id="tab-estoque">
       <div class="app-topbar">
         <div><h1>Estoque</h1><div class="subtitle">O que tem disponível para vender agora</div></div>
-        <button type="button" class="btn btn-dark-outline btn-sm" id="refreshEstoqueBtn">Atualizar</button>
+        <div class="sol-topo-acoes">
+          <button type="button" class="btn btn-primary btn-sm" id="solAbrirBtn">Solicitar saída</button>
+          <button type="button" class="btn btn-dark-outline btn-sm" id="refreshEstoqueBtn">Atualizar</button>
+        </div>
       </div>
       <div class="panel">
         <div id="estoqueList"><div class="empty-state">Carregando...</div></div>
+      </div>
+
+      <!-- Solicitações de saída feitas por esta atendente -->
+      <div class="panel" id="solPanel">
+        <div class="panel-header"><div><h2>Minhas solicitações</h2>
+          <div class="subtitle">Quebra, vencido, consumo ou brinde. O estoque só baixa quando o administrador aprovar.</div></div></div>
+        <div class="field-note" id="solAviso" role="status"></div>
+        <div id="solLista"><div class="empty-state">Carregando...</div></div>
       </div>
     </section>
 
@@ -545,6 +556,53 @@
   </div>
 </div>
 
+<!-- Solicitar saída de estoque (só com internet; o estoque baixa na aprovação do admin) -->
+<div class="modal-overlay hidden" id="solModal">
+  <div class="modal-card cx-dinheiro sol-modal" role="dialog" aria-modal="true" aria-labelledby="solTit">
+    <h2 id="solTit">Solicitar saída do estoque</h2>
+    <p class="subtitle">O estoque só baixa quando o administrador aprovar.</p>
+    <div class="sol-bloco">
+      <div class="sol-linha-add">
+        <div class="field">
+          <label for="solProduto">Produto</label>
+          <select id="solProduto"></select>
+        </div>
+        <div class="field hidden" id="solSaborField">
+          <label for="solSabor">Sabor</label>
+          <select id="solSabor"></select>
+        </div>
+        <div class="field">
+          <label for="solQtd">Quantidade (un)</label>
+          <input type="number" id="solQtd" min="1" step="1" value="1" inputmode="numeric">
+        </div>
+      </div>
+      <div class="field-note" id="solItemErro" role="alert"></div>
+      <button type="button" class="btn btn-dark-outline btn-sm" id="solAddItem">Adicionar item</button>
+      <ul class="din-lista sol-itens" id="solItens"></ul>
+    </div>
+    <div class="field">
+      <span class="din-label" id="solMotTit">Motivo</span>
+      <div class="din-cats" id="solMotivos" role="group" aria-labelledby="solMotTit">
+        <button type="button" class="din-cat" data-motivo="Quebra ou perda" aria-pressed="false">Quebra ou perda</button>
+        <button type="button" class="din-cat" data-motivo="Vencido" aria-pressed="false">Vencido</button>
+        <button type="button" class="din-cat" data-motivo="Consumo interno" aria-pressed="false">Consumo interno</button>
+        <button type="button" class="din-cat" data-motivo="Doação" aria-pressed="false">Doação</button>
+        <button type="button" class="din-cat" data-motivo="Brinde ou degustação" aria-pressed="false">Brinde ou degustação</button>
+        <button type="button" class="din-cat" data-motivo="Outro" aria-pressed="false">Outro</button>
+      </div>
+    </div>
+    <div class="field hidden" id="solOutroField">
+      <label for="solOutro">Qual?</label>
+      <input type="text" id="solOutro" maxlength="120" placeholder="Ex.: caixa amassada na entrega" autocomplete="off">
+    </div>
+    <div class="field-note" id="solErro" role="alert"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-dark-outline" id="solFechar">Voltar</button>
+      <button type="button" class="btn btn-primary" id="solEnviar">Enviar solicitação</button>
+    </div>
+  </div>
+</div>
+
 <!-- Fechar caixa -->
 <div class="modal-overlay hidden" id="fecharModal">
   <div class="modal-card">
@@ -576,7 +634,7 @@
 <script src="../assets/js/supabase-client.js"></script>
 <script src="../assets/js/app-ui.js?v=3"></script>
 <script src="../assets/js/offline-queue.js"></script>
-<script src="../assets/js/caixa.js?v=4"></script>
+<script src="../assets/js/caixa.js?v=5"></script>
 <script src="../assets/js/vendor/qrcode.js"></script>
 <script src="../assets/js/printer.js?v=4"></script>
 <script>
@@ -2778,6 +2836,222 @@
     acompCache = await DupuroCaixa.getAcompanhamentos();
     renderShop();
     renderEstoque();
+    await carregarSolicitacoes();
+  });
+
+  // ---- Solicitação de saída de estoque (a atendente pede; o admin aprova) ----
+  // Motivos fixos: o banco (estoque_solicitar_saida) confere a mesma lista.
+  var solModal = document.getElementById('solModal');
+  var solItens = [], solMotivo = null, solLista = [], solCancelArmado = null, solAvisoTimer = null;
+  function erroSol(msg) { var e = document.getElementById('solErro'); e.textContent = msg; e.classList.toggle('show', !!msg); }
+  function erroSolItem(msg) { var e = document.getElementById('solItemErro'); e.textContent = msg; e.classList.toggle('show', !!msg); }
+  function avisoSol(msg, erro) {
+    var a = document.getElementById('solAviso');
+    a.textContent = msg; a.classList.toggle('show', !!msg); a.classList.toggle('ok', !erro && !!msg);
+    clearTimeout(solAvisoTimer);
+    if (msg) solAvisoTimer = setTimeout(function () { a.classList.remove('show', 'ok'); }, 5000);
+  }
+  function produtoSol(id) {
+    if (id === '' || id == null) return null;
+    return productsCache.filter(function (x) { return x.modo === 'embalado' && String(x.id) === String(id); })[0] || null;
+  }
+  // Estoque disponível do produto (ou do sabor, no multissabor).
+  function estoqueSol(p, sabor) {
+    if (!p.multissabor || p.estoqueRefSabor) return Number(p.estoqueTotal) || 0;
+    var s = (p.sabores || []).filter(function (x) { return x.sabor === sabor; })[0];
+    return s ? (Number(s.estoque) || 0) : 0;
+  }
+  function renderSolProdutos() {
+    var sel = document.getElementById('solProduto');
+    sel.innerHTML = '<option value="">Escolha o produto</option>' + productsCache.filter(function (p) { return p.modo === 'embalado'; }).map(function (p) {
+      var n = Number(p.estoqueTotal) || 0;
+      return '<option value="' + esc(p.id) + '"' + (n > 0 ? '' : ' disabled') + '>' + esc(p.nome) + ' · ' + n + ' un</option>';
+    }).join('');
+    renderSolSabor();
+  }
+  function renderSolSabor() {
+    var p = produtoSol(document.getElementById('solProduto').value);
+    var campo = document.getElementById('solSaborField'), sel = document.getElementById('solSabor');
+    if (!p || !p.multissabor || p.estoqueRefSabor) { campo.classList.add('hidden'); sel.innerHTML = ''; return; }
+    campo.classList.remove('hidden');
+    sel.innerHTML = '<option value="">Escolha o sabor</option>' + (p.sabores || []).map(function (s) {
+      var n = Number(s.estoque) || 0;
+      return '<option value="' + esc(s.sabor) + '"' + (n > 0 ? '' : ' disabled') + '>' + esc(s.sabor) + ' · ' + n + ' un</option>';
+    }).join('');
+  }
+  function renderSolItens() {
+    var ul = document.getElementById('solItens');
+    if (!solItens.length) { ul.innerHTML = '<li class="din-vazio">Nenhum item adicionado ainda.</li>'; return; }
+    ul.innerHTML = solItens.map(function (i, idx) {
+      return '<li class="din-item"><div class="din-linha"><strong>' + i.quantidade + ' un · ' + esc(i.produto_nome) + (i.sabor ? ' · ' + esc(i.sabor) : '') + '</strong>' +
+        '<button type="button" class="btn-link-acao perigo" data-sol-rem="' + idx + '">Remover</button></div></li>';
+    }).join('');
+  }
+  function setSolMotivo(m) {
+    solMotivo = m;
+    document.querySelectorAll('#solMotivos [data-motivo]').forEach(function (b) {
+      var on = b.getAttribute('data-motivo') === m;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    document.getElementById('solOutroField').classList.toggle('hidden', m !== 'Outro');
+    if (m !== 'Outro') document.getElementById('solOutro').value = '';
+  }
+  function abrirSolModal() {
+    solItens = [];
+    document.getElementById('solQtd').value = '1';
+    erroSol(''); erroSolItem('');
+    setSolMotivo(null);
+    renderSolProdutos(); renderSolItens();
+    solModal.classList.remove('hidden');
+    document.getElementById('solProduto').focus();
+  }
+  function fecharSolModal() { solModal.classList.add('hidden'); }
+  function adicionarItemSol() {
+    erroSolItem('');
+    var p = produtoSol(document.getElementById('solProduto').value);
+    if (!p) { erroSolItem('Escolha o produto.'); return; }
+    var sabor = null;
+    if (p.multissabor && !p.estoqueRefSabor) {
+      sabor = document.getElementById('solSabor').value;
+      if (!sabor) { erroSolItem('Escolha o sabor.'); return; }
+    }
+    var qtd = parseInt(document.getElementById('solQtd').value, 10);
+    if (!(qtd >= 1)) { erroSolItem('Digite uma quantidade de pelo menos 1.'); return; }
+    var disp = estoqueSol(p, sabor);
+    var jaNaLista = solItens.filter(function (i) { return String(i.produto_id) === String(p.id) && (i.sabor || null) === sabor; })
+      .reduce(function (s, i) { return s + i.quantidade; }, 0);
+    if (qtd + jaNaLista > disp) {
+      erroSolItem('Só tem ' + disp + (disp === 1 ? ' un disponível' : ' un disponíveis') + (jaNaLista ? ' (' + jaNaLista + ' já na lista)' : '') + '.');
+      return;
+    }
+    solItens.push({ produto_id: p.id, produto_nome: p.nome, sabor: sabor, quantidade: qtd });
+    document.getElementById('solProduto').value = '';
+    document.getElementById('solQtd').value = '1';
+    renderSolSabor(); renderSolItens();
+  }
+  document.getElementById('solAbrirBtn').addEventListener('click', abrirSolModal);
+  document.getElementById('solFechar').addEventListener('click', fecharSolModal);
+  // Com itens já adicionados, só Voltar fecha (clique fora e Esc não fecham).
+  solModal.addEventListener('click', function (e) { if (e.target === solModal && !solItens.length) fecharSolModal(); });
+  solModal.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') { e.stopPropagation(); if (!solItens.length) fecharSolModal(); }
+    if (e.key === 'Enter' && e.target.id === 'solQtd') adicionarItemSol();
+  });
+  document.getElementById('solProduto').addEventListener('change', function () { erroSolItem(''); renderSolSabor(); });
+  document.getElementById('solSabor').addEventListener('change', function () { erroSolItem(''); });
+  document.getElementById('solAddItem').addEventListener('click', adicionarItemSol);
+  document.getElementById('solItens').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-sol-rem]'); if (!b) return;
+    solItens.splice(Number(b.getAttribute('data-sol-rem')), 1); renderSolItens();
+  });
+  document.getElementById('solMotivos').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-motivo]'); if (b) { setSolMotivo(b.getAttribute('data-motivo')); erroSol(''); }
+  });
+  document.getElementById('solOutro').addEventListener('input', function () { erroSol(''); });
+  document.getElementById('solEnviar').addEventListener('click', async function () {
+    erroSol('');
+    if (!solItens.length) { erroSol('Adicione pelo menos um item.'); return; }
+    if (!solMotivo) { erroSol('Escolha o motivo.'); return; }
+    var outro = null;
+    if (solMotivo === 'Outro') {
+      outro = document.getElementById('solOutro').value.trim();
+      if (outro.length < 2 || outro.length > 120) { erroSol('Escreva o motivo com 2 a 120 caracteres.'); document.getElementById('solOutro').focus(); return; }
+      if (/[<>]/.test(outro)) { erroSol('Tire os sinais < e > do texto.'); return; }
+    }
+    if (window.DupuroOffline && !DupuroOffline.estaOnline()) { erroSol('Sem internet agora. Envie quando a conexão voltar.'); return; }
+    var btn = this; btn.disabled = true;
+    var itens = solItens.map(function (i) { return { produto_id: i.produto_id, sabor: i.sabor, quantidade: i.quantidade }; });
+    try {
+      var r = await DupuroCaixa.solicitarSaida(itens, solMotivo, outro);
+      if (r.error) {
+        if (window.DupuroOffline && DupuroOffline.ehErroDeRede(r.error)) {
+          erroSol('A internet falhou. Antes de mandar de novo, confira em "Minhas solicitações" se ela já chegou.');
+          await carregarSolicitacoes();
+          return;
+        }
+        erroSol(r.error.message || 'Não deu pra enviar. Tente de novo.');
+        return;
+      }
+      fecharSolModal();
+      avisoSol('Solicitação enviada. Aguarde a aprovação.');
+      await carregarSolicitacoes();
+    } catch (e) {
+      erroSol('Não deu pra enviar. Tente de novo.');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  function fmtDataSol(iso) {
+    return new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  function seloSol(s) {
+    if (s.status === 'aprovada') return '<span class="sol-status aprovada">Aprovada</span>';
+    if (s.status === 'recusada') return '<span class="sol-status recusada">Recusada: ' + esc(s.recusa_motivo || 'sem motivo informado') + '</span>';
+    if (s.status === 'cancelada') return '<span class="sol-status cancelada">Cancelada</span>';
+    return '<span class="sol-status pendente">Aguardando aprovação</span>';
+  }
+  function renderSolLista() {
+    var box = document.getElementById('solLista');
+    if (!solLista.length) { box.innerHTML = '<div class="empty-state">Nenhuma solicitação ainda.</div>'; return; }
+    box.innerHTML = solLista.map(function (s) {
+      var itens = (s.estoque_solicitacao_itens || []).map(function (i) {
+        return i.quantidade + ' un · ' + esc(i.produto_nome) + (i.sabor ? ' · ' + esc(i.sabor) : '');
+      }).join('<br>');
+      var motivo = s.motivo === 'Outro' && s.motivo_outro ? 'Outro: ' + esc(s.motivo_outro) : esc(s.motivo);
+      var armado = solCancelArmado === String(s.id);
+      return '<div class="sol-item">' +
+        '<div class="din-linha"><strong>' + esc(fmtDataSol(s.criado_em)) + '</strong>' + seloSol(s) + '</div>' +
+        '<div class="din-desc">' + itens + '</div>' +
+        '<div class="din-desc">Motivo: ' + motivo + '</div>' +
+        (s.status === 'pendente'
+          ? '<div class="din-acoes"><button type="button" class="btn-link-acao perigo" data-sol-cancelar="' + esc(s.id) + '">' + (armado ? 'Confirmar cancelamento' : 'Cancelar') + '</button></div>'
+          : '') +
+        '</div>';
+    }).join('');
+  }
+  async function carregarSolicitacoes() {
+    var box = document.getElementById('solLista');
+    if (window.DupuroOffline && !DupuroOffline.estaOnline()) {
+      box.innerHTML = '<div class="empty-state">Sem internet: não dá pra carregar as solicitações agora.</div>';
+      return;
+    }
+    var r;
+    try { r = await DupuroCaixa.listarSolicitacoes(); } catch (e) { r = { error: e, solicitacoes: [] }; }
+    if (r.error) {
+      var rede = !!(window.DupuroOffline && DupuroOffline.ehErroDeRede(r.error));
+      box.innerHTML = '<div class="empty-state">' + (rede
+        ? 'Não deu pra falar com o servidor agora. Tente de novo quando a internet voltar.'
+        : 'Não deu pra carregar as solicitações. ' + esc(r.error.message || '')) + '</div>';
+      return;
+    }
+    solLista = r.solicitacoes || [];
+    solCancelArmado = null;
+    renderSolLista();
+  }
+  // Cancelar: primeiro toque arma ("Confirmar cancelamento"), segundo toque cancela.
+  document.getElementById('solLista').addEventListener('click', async function (e) {
+    var b = e.target.closest('[data-sol-cancelar]'); if (!b) return;
+    var id = b.getAttribute('data-sol-cancelar');
+    if (solCancelArmado !== id) { solCancelArmado = id; renderSolLista(); return; }
+    b.disabled = true;
+    try {
+      var r = await DupuroCaixa.cancelarSolicitacao(id);
+      if (r.error) {
+        var redeCancel = !!(window.DupuroOffline && DupuroOffline.ehErroDeRede(r.error));
+        var msgCancel = redeCancel ? 'A internet falhou. Tente de novo em instantes.' : (r.error.message || 'Não deu pra cancelar. Tente de novo.');
+        avisoSol(msgCancel, true); solCancelArmado = null; renderSolLista();
+        // O cancelamento pode ter chegado ao banco antes da falha: relê a lista.
+        if (redeCancel) await carregarSolicitacoes();
+        return;
+      }
+      avisoSol('Solicitação cancelada.');
+      await carregarSolicitacoes();
+    } catch (err) {
+      avisoSol('Não deu pra cancelar. Tente de novo.', true);
+    } finally {
+      b.disabled = false;
+    }
   });
 
   // ---- Promoções do dia ----
@@ -2966,6 +3240,8 @@
     if (tab === 'promos') loadPromos();
     // Pedidos abertos: recarrega ao abrir (outro PC pode ter mudado).
     if (tab === 'abertos') loadAbertos();
+    // Estoque: as solicitações da atendente recarregam ao abrir a aba.
+    if (tab === 'estoque') carregarSolicitacoes();
   }
   navItems.forEach(function (link) {
     link.addEventListener('click', function (e) { e.preventDefault(); goTo(link.getAttribute('data-tab')); });

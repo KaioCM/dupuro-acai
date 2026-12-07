@@ -739,6 +739,25 @@ var DupuroAdmin = (function () {
     return r.error ? [] : (r.data || []);
   }
 
+  // ---------- Solicitações do caixa (saída de estoque pedida pela atendente) ----------
+  // Só o admin vê e decide (RLS). Erro vira exceção: quem chama decide o que mostrar.
+  // Pendentes sem limite (nunca somem da fila); decididas, as 30 mais recentes. Pendentes primeiro.
+  async function getSolicitacoesEstoque() {
+    var campos = 'id, motivo, motivo_outro, status, solicitante_nome, criado_em, decidido_em, recusa_motivo, estoque_solicitacao_itens(produto_id, produto_nome, sabor, quantidade)';
+    var pend = await client.from('estoque_solicitacoes').select(campos)
+      .eq('status', 'pendente').order('criado_em', { ascending: false });
+    if (pend.error) throw pend.error;
+    var decid = await client.from('estoque_solicitacoes').select(campos)
+      .neq('status', 'pendente').order('criado_em', { ascending: false }).limit(30);
+    if (decid.error) throw decid.error;
+    return (pend.data || []).concat(decid.data || []);
+  }
+  // Aprovar baixa o estoque no banco (um ajuste por item); recusar leva o motivo.
+  async function decidirSolicitacaoEstoque(id, aprovar, recusaMotivo) {
+    var r = await client.rpc('estoque_decidir_solicitacao', { p_id: id, p_aprovar: !!aprovar, p_recusa_motivo: aprovar ? null : (recusaMotivo || null) });
+    return { error: r.error };
+  }
+
   // Vendas com cupom fiscal autorizado: no admin elas não podem ser excluídas nem
   // corrigidas sem aviso (o cupom só se cancela pelo caixa, em até 30 min).
   async function getNumerosComNfce() {
@@ -924,15 +943,17 @@ var DupuroAdmin = (function () {
   }
 
   // Contagem leve pro aviso de pedido novo (o admin confere a cada minuto, sem
-  // baixar a lista inteira): pedidos de revendedor esperando confirmação e
-  // entregas do delivery já pagas.
+  // baixar a lista inteira): pedidos de revendedor esperando confirmação, entregas
+  // do delivery já pagas e solicitações de estoque do caixa pendentes.
   async function getContagemNovos() {
     var r = await Promise.all([
       // Pedido do revendedor já nasce confirmado (migration_051): conta os abertos.
       client.from('orders').select('numero', { count: 'exact', head: true }).in('status', ['enviado', 'processando']),
-      client.from('delivery_pedidos').select('id', { count: 'exact', head: true }).eq('status', 'pago')
+      client.from('delivery_pedidos').select('id', { count: 'exact', head: true }).eq('status', 'pago'),
+      client.from('estoque_solicitacoes').select('id', { count: 'exact', head: true }).eq('status', 'pendente')
     ]);
-    return { pedidos: r[0].count || 0, delivery: r[1].count || 0 };
+    // estoqueSol null = consulta falhou (quem chama não mexe no contador).
+    return { pedidos: r[0].count || 0, delivery: r[1].count || 0, estoqueSol: r[2].error ? null : (r[2].count || 0) };
   }
 
   // ---------- Cupons ----------
@@ -1243,6 +1264,8 @@ var DupuroAdmin = (function () {
     cancelarDelivery: cancelarDelivery,
     ajustarEstoque: ajustarEstoque,
     getAjustesEstoque: getAjustesEstoque,
+    getSolicitacoesEstoque: getSolicitacoesEstoque,
+    decidirSolicitacaoEstoque: decidirSolicitacaoEstoque,
     getNumerosComNfce: getNumerosComNfce,
     getNfceEmissoes: getNfceEmissoes,
     guardarCopiasNfce: guardarCopiasNfce,

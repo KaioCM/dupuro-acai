@@ -25,6 +25,14 @@
   /* Dourado — gradiente âmbar da elipse do logo */
   --gold: #F5B301;
   --gold-strong: #E28F00;
+
+  /* Solicitação de saída de estoque (caixa) */
+  --sol-borda: rgba(96,16,80,0.12);
+  --sol-borda-leve: rgba(96,16,80,0.08);
+  --sol-pendente-bg: rgba(245,179,1,0.18);
+  --sol-aprovada-bg: rgba(139,184,49,0.18);
+  --sol-recusada-bg: rgba(192,57,43,0.12);
+  --sol-cancelada-bg: rgba(122,90,114,0.14);
   --gold-soft: #FFD34D;
 
   /* Verde-limão do anel e das folhas */
@@ -2714,6 +2722,7 @@ a.stat-card.alerta .stat-sub { color: var(--warning); font-weight: 800; }
 .ajuste-quando { color: var(--text-light); font-variant-numeric: tabular-nums; }
 .ajuste-motivo { grid-column: 2 / -1; font-size: 13px; color: var(--text-light); }
 .ajustes-lista .ajuste-vazio { display: block; color: var(--text-light); }
+.sol-lista { list-style: none; margin: 8px 0 0; padding: 0; }
 .fiscal-auditoria { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 16px; }
 .fiscal-auditoria-nota { flex: 1 1 260px; font-size: 13px; color: var(--text-light); }
 .fiscal-auditoria .ajustes-lista { flex: 1 1 100%; }
@@ -3285,6 +3294,21 @@ a.stat-card.alerta .stat-sub { color: var(--warning); font-weight: 800; }
 .din-troco > div { display: flex; gap: 8px; }
 .din-troco input { flex: 1; min-width: 0; min-height: 40px; padding: 8px 12px; border: 1.5px solid rgba(96,16,80,0.2); border-radius: 10px; font: inherit; font-size: 16px; }
 @media (max-width: 420px) { .din-cats { grid-template-columns: 1fr; } }
+
+/* Solicitação de saída de estoque (aba Estoque do caixa) */
+.sol-topo-acoes { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.sol-modal .sol-bloco { margin: 4px 0 16px; padding-top: 12px; border-top: 1px solid var(--sol-borda); }
+.sol-linha-add { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+.sol-linha-add .field { flex: 1 1 150px; min-width: 0; }
+.sol-linha-add #solQtd { width: 100%; }
+.sol-itens { margin-top: 10px; }
+.sol-item { padding: 10px 0; }
+.sol-item + .sol-item { border-top: 1px solid var(--sol-borda-leve); }
+span.sol-status { display: inline-block; font-size: 12.5px; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: var(--cream-2); color: var(--roxo-900); }
+span.sol-status.pendente { background: var(--sol-pendente-bg); color: var(--warning); }
+span.sol-status.aprovada { background: var(--sol-aprovada-bg); color: var(--verde-dark); }
+span.sol-status.recusada { background: var(--sol-recusada-bg); color: var(--danger); }
+span.sol-status.cancelada { background: var(--sol-cancelada-bg); color: var(--text-light); }
 /* Diálogos do caixa ficam acima da barra inferior do celular */
 .pg-caixa .modal-overlay { z-index: 1200; }
 

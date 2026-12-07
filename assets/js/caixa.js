@@ -90,7 +90,7 @@ var DupuroCaixa = (function () {
       return {
         id: p.id, nome: p.nome, preco: Number(p.preco), imagemUrl: p.imagem_url,
         tipo: p.tipo || 'varejo', modo: modo, multissabor: multissabor, litros: Number(p.litros) || 0,
-        multissaborIncluirAcai: incluiAcai,
+        multissaborIncluirAcai: incluiAcai, estoqueRefSabor: p.estoque_ref_sabor || null,
         sabores: sabores, estoqueTotal: estoqueTotal,
         compartilhado: shared,
         acompGratis: 0, acompExtraPreco: 0
@@ -340,6 +340,39 @@ var DupuroCaixa = (function () {
       .eq('sessao_id', sessaoId).is('anulado_em', null)
       .order('criado_em', { ascending: false });
     return r.error ? [] : (r.data || []);
+  }
+
+  // ---------- Solicitação de saída de estoque (online) ----------
+  // A atendente pede a baixa (quebra, vencido, consumo, brinde...); o estoque só
+  // baixa quando o admin aprova. Precisa de internet, como o dinheiro do caixa.
+  // Lista: a RLS deixa a atendente ver só as próprias solicitações.
+  async function solicitarSaida(itens, motivo, motivoOutro) {
+    var off = semInternet('Solicitar saída'); if (off) return { id: null, error: off.error };
+    var r = await client.rpc('estoque_solicitar_saida', { p_itens: itens, p_motivo: motivo, p_motivo_outro: motivoOutro || null });
+    return { id: r.data || null, error: r.error };
+  }
+  // Pendentes sempre aparecem (sem limite); junto vêm as 20 mais recentes. Sem duplicar.
+  async function listarSolicitacoes() {
+    var campos = 'id, motivo, motivo_outro, status, criado_em, decidido_em, recusa_motivo, estoque_solicitacao_itens(produto_nome, sabor, quantidade)';
+    var qPendentes = client.from('estoque_solicitacoes').select(campos)
+      .eq('status', 'pendente').order('criado_em', { ascending: false });
+    var qRecentes = client.from('estoque_solicitacoes').select(campos)
+      .order('criado_em', { ascending: false }).limit(20);
+    var res = await Promise.all([qPendentes, qRecentes]);
+    var erro = res[0].error || res[1].error;
+    if (erro) return { error: erro, solicitacoes: [] };
+    var vistos = {}, lista = [];
+    (res[0].data || []).concat(res[1].data || []).forEach(function (s) {
+      if (vistos[s.id]) return;
+      vistos[s.id] = true; lista.push(s);
+    });
+    lista.sort(function (a, b) { return new Date(b.criado_em) - new Date(a.criado_em); });
+    return { error: null, solicitacoes: lista };
+  }
+  async function cancelarSolicitacao(id) {
+    var off = semInternet('Cancelar a solicitação'); if (off) return { error: off.error };
+    var r = await client.rpc('estoque_cancelar_solicitacao', { p_id: id });
+    return { error: r.error };
   }
 
   // Sincroniza as vendas que ficaram na fila offline. Chamado ao voltar a
@@ -688,6 +721,9 @@ var DupuroCaixa = (function () {
     devolverTroco: devolverTroco,
     anularMovimento: anularMovimento,
     getMovimentos: getMovimentos,
+    solicitarSaida: solicitarSaida,
+    listarSolicitacoes: listarSolicitacoes,
+    cancelarSolicitacao: cancelarSolicitacao,
     sincronizarOffline: sincronizarOffline,
     filaPendente: filaPendente,
     cancelSale: cancelSale,

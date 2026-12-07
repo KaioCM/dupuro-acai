@@ -29,7 +29,7 @@
       <a href="#inicio" class="sidebar-link active" data-tab="inicio"><span class="ic"><svg><use href="#m-hoje"/></svg></span> Início</a>
       <a href="#pedidos" class="sidebar-link" data-tab="pedidos"><span class="ic"><svg><use href="#m-painel"/></svg></span> Pedidos <span class="badge-pill hidden" data-badge="pedidos"></span></a>
       <a href="rotas.html" class="sidebar-link"><span class="ic"><svg><use href="#m-globo"/></svg></span> Rotas de entrega</a>
-      <a href="#estoque" class="sidebar-link" data-tab="estoque"><span class="ic"><svg><use href="#m-fabrica"/></svg></span> Produção e estoque</a>
+      <a href="#estoque" class="sidebar-link" data-tab="estoque"><span class="ic"><svg><use href="#m-fabrica"/></svg></span> Produção e estoque <span class="badge-pill hidden" data-badge="estoque"></span></a>
       <a href="#numeros" class="sidebar-link" data-tab="numeros"><span class="ic"><svg><use href="#m-grafico"/></svg></span> Números</a>
       <a href="#feedbacks" class="sidebar-link" data-tab="feedbacks"><span class="ic"><svg><use href="#m-chat"/></svg></span> Feedbacks</a>
       <a href="#cadastros" class="sidebar-link" data-tab="cadastros"><span class="ic"><svg><use href="#m-pasta"/></svg></span> Cadastros <span class="badge-pill hidden" data-badge="cadastros"></span></a>
@@ -175,6 +175,17 @@
     <section class="tab-panel hidden" id="tab-estoque">
       <div class="app-topbar">
         <div><h1>Produção e estoque</h1><div class="subtitle">O que repor, o que foi produzido e quanto custou</div></div>
+      </div>
+
+      <!-- Fila de ação: saídas de caixa pedidas pela atendente (aprovar tira do estoque) -->
+      <div class="panel" id="solicitacoesBox">
+        <h2>Solicitações do caixa</h2>
+        <div class="subtitle">A atendente pediu a saída de caixas da loja. Aprovar tira do estoque.</div>
+        <div id="solicitacoesLista"><div class="empty-state">Carregando…</div></div>
+        <details class="ajustes-recentes">
+          <summary>Decididas recentemente</summary>
+          <ul class="ajustes-lista" id="solicitacoesDecididas"></ul>
+        </details>
       </div>
 
       <details class="bloco-novo" id="novaLevaBox">
@@ -870,7 +881,7 @@
 <nav class="bottom-nav" aria-label="Navegação principal">
   <a href="#inicio" data-tab="inicio" class="active"><span class="ic"><svg><use href="#m-hoje"/></svg></span><span>Início</span></a>
   <a href="#pedidos" data-tab="pedidos"><span class="ic"><svg><use href="#m-painel"/></svg></span><span>Pedidos</span><span class="badge-pill hidden" data-badge="pedidos"></span></a>
-  <a href="#estoque" data-tab="estoque"><span class="ic"><svg><use href="#m-fabrica"/></svg></span><span>Estoque</span></a>
+  <a href="#estoque" data-tab="estoque"><span class="ic"><svg><use href="#m-fabrica"/></svg></span><span>Estoque</span><span class="badge-pill hidden" data-badge="estoque"></span></a>
   <a href="#numeros" data-tab="numeros"><span class="ic"><svg><use href="#m-grafico"/></svg></span><span>Números</span></a>
   <button type="button" id="maisBtn" aria-controls="sidebar" aria-expanded="false" aria-label="Mais: cadastros, equipe, conta e Feedbacks"><span class="ic"><svg><use href="#m-mais"/></svg></span><span>Mais</span><span class="badge-pill hidden" data-badge="cadastros"></span></button>
 </nav>
@@ -880,7 +891,7 @@
 <script src="../assets/js/supabase-config.js"></script>
 <script src="../assets/js/supabase-client.js"></script>
 <script src="../assets/js/app-ui.js"></script>
-<script src="../assets/js/admin.js?v=17"></script>
+<script src="../assets/js/admin.js?v=18"></script>
 <script src="../assets/js/vendor/qrcode.js"></script>
 <script src="../assets/js/vendor/jszip.min.js"></script>
 <script src="../assets/js/printer.js?v=4"></script>
@@ -1577,7 +1588,7 @@
   // Ajuste manual: formulário logo abaixo da linha do produto (somar/tirar, motivo).
   var MOTIVOS = ['Contagem (corrigir o número)', 'Quebra ou perda', 'Brinde ou degustação', 'Outro'];
   function abrirAjuste(p, linha) {
-    var aberto = document.querySelector('.ajuste-linha');
+    var aberto = document.querySelector('#stockSummary .ajuste-linha');
     if (aberto) { var era = aberto.getAttribute('data-produto') === String(p.id); aberto.remove(); if (era) return; }
     var sabores = p.multissabor ? p.sabores : [];
     var li = document.createElement('li');
@@ -1640,6 +1651,66 @@
         '<strong class="' + (a.delta > 0 ? 'nivel saudavel' : 'nivel esgotado') + '">' + (a.delta > 0 ? '+' : '') + a.delta + '</strong>' +
         '<span class="ajuste-motivo">' + esc(a.motivo) + '</span></li>';
     }).join('') : '<li class="ajuste-vazio">Nenhum ajuste ainda. Use "Ajustar" no estoque acima pra corrigir uma contagem.</li>';
+  }
+
+  // ---- Solicitações do caixa: a atendente pede saída de caixas; o admin aprova ou recusa ----
+  // Aprovar tira do estoque (o banco grava um ajuste por item, com Desfazer no histórico).
+  // Recusar pede o motivo, num formulário inline. Pendentes em cima; decididas recolhidas.
+  var solicitacoesMap = {};
+  var STATUS_SOL = { aprovada: 'Aprovada', cancelada: 'Cancelada pela atendente' };
+  function textoItensSol(s) {
+    return (s.estoque_solicitacao_itens || []).map(function (i) {
+      return i.quantidade + ' un · ' + i.produto_nome + (i.sabor ? ' · ' + i.sabor : '');
+    });
+  }
+  function motivoSol(s) { return s.motivo_outro || s.motivo || '—'; }
+  function quandoSol(iso) { return new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); }
+  function linhaSolicitacao(s) {
+    return '<li class="estoque-linha" data-sol-linha="' + esc(s.id) + '">' +
+      '<div class="estoque-nome"><strong>' + textoItensSol(s).map(esc).join('<br>') + '</strong>' +
+        '<span>Motivo: ' + esc(motivoSol(s)) + '</span><br>' +
+        '<span>por ' + esc(s.solicitante_nome || '—') + ' · ' + esc(quandoSol(s.criado_em)) + '</span></div>' +
+      '<div class="estoque-acoes">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-sol-acao="aprovar">Aprovar</button>' +
+        '<button type="button" class="btn btn-dark-outline btn-sm" data-sol-acao="recusar">Recusar</button>' +
+      '</div></li>';
+  }
+  function formRecusa(id) {
+    var li = document.createElement('li');
+    li.className = 'ajuste-linha';
+    li.setAttribute('data-sol-recusa', id);
+    li.innerHTML = '<form class="ajuste-form sol-recusa">' +
+      '<strong>Recusar a saída</strong>' +
+      '<label>Motivo da recusa<input name="motivo" type="text" maxlength="200" required></label>' +
+      '<div class="ajuste-botoes"><button type="submit" class="btn btn-perigo btn-sm">Confirmar recusa</button>' +
+      '<button type="button" class="btn-link-acao" data-sol-recusa-cancelar>Cancelar</button></div>' +
+      '</form>';
+    return li;
+  }
+  function linhaDecidida(s) {
+    var st = s.status === 'recusada' ? 'Recusada' : (STATUS_SOL[s.status] || s.status);
+    return '<li><span class="ajuste-quando">' + esc(quandoSol(s.decidido_em || s.criado_em)) + '</span>' +
+      '<span>' + esc(textoItensSol(s).join('; ')) + '</span>' +
+      '<strong>' + esc(st) + '</strong>' +
+      (s.status === 'recusada' && s.recusa_motivo ? '<span class="ajuste-motivo">' + esc(s.recusa_motivo) + '</span>' : '') + '</li>';
+  }
+
+  async function renderSolicitacoes() {
+    var box = document.getElementById('solicitacoesLista'), dec = document.getElementById('solicitacoesDecididas');
+    var lista;
+    try { lista = await DupuroAdmin.getSolicitacoesEstoque(); }
+    catch (e) {
+      console.error(e);
+      box.innerHTML = '<div class="empty-state">Não consegui carregar as solicitações agora: ' + esc(motivoErro(e)) + '.</div>';
+      return;
+    }
+    var pend = lista.filter(function (s) { return s.status === 'pendente'; });
+    var decididas = lista.filter(function (s) { return s.status !== 'pendente'; });
+    solicitacoesMap = {};
+    pend.forEach(function (s) { solicitacoesMap[s.id] = s; });
+    box.innerHTML = pend.length ? '<ul class="sol-lista">' + pend.map(linhaSolicitacao).join('') + '</ul>' : '<div class="empty-state">Nenhuma solicitação aguardando.</div>';
+    dec.innerHTML = decididas.length ? decididas.map(linhaDecidida).join('') : '<li class="ajuste-vazio">Nenhuma solicitação decidida ainda.</li>';
+    marcarBadge('estoque', pend.length);
   }
 
   // Atalhos do "o que repor": Ajustar abre o formulário; "+ Leva" abre a leva com o produto.
@@ -5306,6 +5377,7 @@
     // Voltar pro Início ou pros Números relê (as leituras vêm do cache de 30 s).
     if (tab === 'inicio' && abasProntas.inicio) renderInicio();
     if (tab === 'numeros' && abasProntas.numeros) renderOverview();
+    if (tab === 'estoque' && abasProntas.estoque) renderSolicitacoes();
     carregarAba(tab).then(function () { drawChartsFor(tab); });
   }
 
@@ -5388,8 +5460,10 @@
       DupuroAdmin.getProducts(), DupuroAdmin.getDeliveryPedidos(),
       DupuroAdmin.getLeadsPuri().catch(function (e) { console.error(e); return []; }) // tabela/colunas novas: se faltar, o Início segue sem a visita
       , ehKayoPuri().then(function (k) { return k ? DupuroAdmin.getCustoPuri().catch(function () { return null; }) : null; }) // aviso de custo da Puri: só o Kayo; se falhar, não mostra nada
+      , DupuroAdmin.getSolicitacoesEstoque().catch(function (e) { console.error(e); return null; }) // solicitações do caixa: se falhar, null = o Início não mostra o aviso nem mexe no contador
     ]);
     var custoPuri = r[5];
+    var solPendentes = r[6] ? r[6].filter(function (s) { return s.status === 'pendente'; }).length : null;
     var pedidos = r[0], pendentes = r[1], estoque = contarEstoque(r[2]), delivery = r[3];
     var visitas = r[4].filter(function (l) { return l.visita_status === 'pedida'; });
     var naoLoja = pedidos.filter(function (o) { return o.origem !== 'loja'; }); // mesma regra da fila de Pedidos
@@ -5402,6 +5476,7 @@
     marcarBadge('revendedores', pendentesN);
     marcarBadge('puri', visitasPuriN + quentesPuriN);
     marcarBadge('cadastros', pendentesN + visitasPuriN + quentesPuriN);
+    if (solPendentes !== null) marcarBadge('estoque', solPendentes);
 
     function resumoPedido(o) { return esc(o.numero) + ' · ' + esc(o.revendedorNome) + ' · ' + moeda(o.valor); }
     var itens = [];
@@ -5455,6 +5530,11 @@
         detalhe: estouro ? 'Ela segue com respostas fixas.' : 'Passando do limite, ela segue só com respostas fixas até o mês virar.'
       });
     }
+    if (solPendentes) itens.push({ // null (leitura falhou) ou 0: sem card
+      tom: 'atencao', n: solPendentes, ir: 'estoque', acao: 'Ver solicitações',
+      titulo: solPendentes === 1 ? '1 solicitação de estoque do caixa' : solPendentes + ' solicitações de estoque do caixa',
+      detalhe: 'Aprove ou recuse a saída de caixas.'
+    });
     if (estoque.esgotado || estoque.baixo) itens.push({
       tom: 'info', n: estoque.esgotado || estoque.baixo, ir: 'estoque', acao: 'Ver estoque',
       titulo: estoque.esgotado ? plural(estoque.esgotado, 'sabor esgotado', 'sabores esgotados') : plural(estoque.baixo, 'sabor com estoque baixo', 'sabores com estoque baixo'),
@@ -6301,7 +6381,7 @@
   var CARREGA = {
     inicio: [renderInicio],
     pedidos: [renderProducts, renderPedidosFila, renderOrders, populateResellerSelect, updateOrderNumberPreview, loadLimiteLitros, loadPedidoMinimoDelivery, renderFinanceiro],
-    estoque: [renderProducts, resetProdForm, renderProducoes, renderAjustes],
+    estoque: [renderSolicitacoes, renderProducts, resetProdForm, renderProducoes, renderAjustes],
     numeros: [renderOverview, renderAudits, renderCaixaFechamentos, renderTaxasEntregador, renderNotas],
     cadastros: [renderPending, renderResellers, renderProducts, renderAcompanhamentos, renderPromocoesAdmin, renderCoupons, loadLimiteLitros, loadPedidoMinimoDelivery, populateResellerSelect, renderLeadsPuri, renderFatosPuri],
     feedbacks: [renderFeedbacks],
@@ -6350,6 +6430,7 @@
   // confirmação. Mudou a contagem, relê as listas: o pedido aparece sozinho,
   // sem precisar recarregar.
   var ultimaContagem = null;
+  var ultimasSol = null;
   setInterval(async function () {
     if (document.visibilityState !== 'visible') return;
     var c = await DupuroAdmin.getContagemNovos();
@@ -6362,7 +6443,106 @@
       if (c.pedidos + c.delivery > 0) toast('Chegou pedido novo pra confirmar.');
     }
     ultimaContagem = chave;
+    // Solicitações do caixa: o contador vale sempre; a lista relê quando a contagem muda,
+    // qualquer que seja a aba aberta. Com formulário de recusa aberto, a lista não é refeita (apagaria o texto).
+    if (c.estoqueSol !== null && c.estoqueSol !== undefined) {
+      marcarBadge('estoque', c.estoqueSol);
+      if (c.estoqueSol !== ultimasSol) {
+        if (!listaSol.querySelector('[data-sol-recusa]')) { await renderSolicitacoes(); ultimasSol = c.estoqueSol; }
+        if (abaAtual === 'inicio') renderInicio();
+      }
+    }
   }, 60000);
+
+  // Aprovar/recusar a solicitação do caixa (botões gerados em renderSolicitacoes).
+  async function decidirSolicitacao(id, aprovar, motivo) {
+    var linha = document.querySelector('#solicitacoesLista [data-sol-linha="' + id + '"]');
+    var rec = document.querySelector('#solicitacoesLista [data-sol-recusa="' + id + '"]');
+    var bs = [].slice.call(linha ? linha.querySelectorAll('button') : []).concat(rec ? [].slice.call(rec.querySelectorAll('button')) : []);
+    if (!bs.length) { await renderSolicitacoes(); return; }
+    var itens = (solicitacoesMap[id] && solicitacoesMap[id].estoque_solicitacao_itens) || [];
+    bs.forEach(function (x) { x.disabled = true; });
+    var ok = false;
+    try {
+      var r = await DupuroAdmin.decidirSolicitacaoEstoque(id, aprovar, motivo);
+      if (r.error) {
+        aviso('Não foi possível ' + (aprovar ? 'aprovar' : 'recusar') + ': ' + motivoErro(r.error) + '.');
+        // Já decidida (outra pessoa decidiu) ou apagada: a lista está velha, relê.
+        if (/já foi decidida|não encontrada/i.test(String(r.error.message || ''))) await renderSolicitacoes();
+        return;
+      }
+      ok = true;
+    } catch (e) {
+      console.error(e);
+      aviso('Não foi possível ' + (aprovar ? 'aprovar' : 'recusar') + ': ' + motivoErro(e) + '.');
+      // A RPC pode ter sido aplicada antes da falha de rede: relê a lista.
+      try { await renderSolicitacoes(); } catch (e2) { console.error(e2); }
+    } finally {
+      bs.forEach(function (x) { x.disabled = false; });
+    }
+    if (!ok) return;
+    if (aprovar) {
+      toast('Saída aprovada. Estoque atualizado.', function () { desfazerSolicitacao(id, itens); });
+      try { await Promise.all([renderSolicitacoes(), renderProducts(), renderAjustes()]); }
+      catch (e) { console.error(e); aviso('A saída foi aprovada, mas a tela não atualizou. Recarregue a página.'); }
+    } else {
+      toast('Solicitação recusada.');
+      try { await renderSolicitacoes(); } catch (e) { console.error(e); }
+    }
+  }
+  // Desfazer da aprovação: devolve cada item ao estoque (um ajuste por item, no histórico).
+  // A solicitação continua "aprovada"; o histórico de ajustes registra a volta.
+  async function desfazerSolicitacao(id, itens) {
+    var erro = null, voltaram = 0, total = 0;
+    try {
+      for (var i = 0; i < itens.length; i++) {
+        var it = itens[i];
+        if (it.produto_id == null) continue;
+        total++;
+        var d = await DupuroAdmin.ajustarEstoque(it.produto_id, it.sabor || null, +it.quantidade, ('Desfazer: Caixa #' + id).slice(0, 120));
+        if (d.error) { erro = d.error; break; }
+        voltaram++;
+      }
+    } catch (e) { erro = e; }
+    try { await Promise.all([renderProducts(), renderAjustes()]); } catch (e) { console.error(e); }
+    if (erro) aviso('Voltaram ' + voltaram + ' de ' + total + ' itens ao estoque. O resto deu erro: ' + motivoErro(erro) + '.');
+    else toast('Saída desfeita. O estoque voltou.');
+  }
+  var listaSol = document.getElementById('solicitacoesLista');
+  listaSol.addEventListener('click', async function (e) {
+    var cancelar = e.target.closest('[data-sol-recusa-cancelar]');
+    if (cancelar) { cancelar.closest('[data-sol-recusa]').remove(); return; }
+    var b = e.target.closest('[data-sol-acao]');
+    if (!b || b.disabled) return;
+    var id = b.closest('[data-sol-linha]').getAttribute('data-sol-linha');
+    var s = solicitacoesMap[id];
+    if (!s) { await renderSolicitacoes(); return; }
+    if (b.getAttribute('data-sol-acao') === 'aprovar') {
+      // Trava a linha antes da confirmação (evita dois Aprovar); se desistir, reabilita.
+      var botoesLinha = [].slice.call(b.closest('[data-sol-linha]').querySelectorAll('button'));
+      botoesLinha.forEach(function (x) { x.disabled = true; });
+      if (!(await confirmar('Aprovar a saída? Vai tirar do estoque: ' + textoItensSol(s).join('; ') + '.'))) {
+        botoesLinha.forEach(function (x) { x.disabled = false; });
+        return;
+      }
+      await decidirSolicitacao(s.id, true, null);
+    } else {
+      var aberto = listaSol.querySelector('[data-sol-recusa="' + id + '"]');
+      if (aberto) { aberto.querySelector('input').focus(); return; }
+      var form = formRecusa(s.id);
+      b.closest('[data-sol-linha]').after(form);
+      form.querySelector('input').focus();
+    }
+  });
+  listaSol.addEventListener('submit', async function (e) {
+    var f = e.target;
+    if (!f.classList.contains('sol-recusa')) return;
+    e.preventDefault();
+    var motivo = f.querySelector('input').value.trim();
+    if (motivo.length < 2 || motivo.length > 200) { aviso('O motivo da recusa precisa ter de 2 a 200 caracteres.'); return; }
+    if (/[<>]/.test(motivo)) { aviso('O motivo não pode ter os sinais < ou >.'); return; }
+    await decidirSolicitacao(Number(f.closest('[data-sol-recusa]').getAttribute('data-sol-recusa')), false, motivo);
+  });
 
   // Pré-carga das outras abas em segundo plano (a inicial já começou no goTo).
   for (var a = 0; a < ABAS.length; a++) await carregarAba(ABAS[a]);
